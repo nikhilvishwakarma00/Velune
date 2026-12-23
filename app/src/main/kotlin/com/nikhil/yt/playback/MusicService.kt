@@ -4173,8 +4173,9 @@ class MusicService :
 
                 val streamUrl = nonNullPlayback.streamUrl
 
-                playbackUrlCache[mediaId] =
-                    streamUrl to System.currentTimeMillis() + (nonNullPlayback.streamExpiresInSeconds * 1000L)
+                if (nonNullPlayback.streamExpiresAtMs > System.currentTimeMillis()) {
+                    playbackUrlCache[mediaId] = streamUrl to nonNullPlayback.streamExpiresAtMs
+                }
                 val length = if (dataSpec.length >= 0) minOf(dataSpec.length, CHUNK_LENGTH) else CHUNK_LENGTH
                 return@Factory dataSpec.withUri(streamUrl.toUri()).subrange(dataSpec.uriPositionOffset, length)
             }
