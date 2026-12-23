@@ -9,6 +9,9 @@
 package com.nikhil.yt.utils
 
 import android.net.ConnectivityManager
+import com.nikhil.yt.utils.StreamAttempts.Lease
+import com.nikhil.yt.utils.StreamAttempts.Probe
+import com.nikhil.yt.utils.StreamAttempts.probeStatus
 import androidx.media3.common.PlaybackException
 import com.nikhil.yt.constants.AudioQuality
 import com.nikhil.yt.constants.PlayerStreamClient
@@ -88,12 +91,7 @@ object YTPlayerUtils {
         WEB_CREATOR,
         WEB_REMIX
     )
-    private data class CachedStreamUrl(
-        val url: String,
-        val expiresAtMs: Long,
-    )
-
-    private val streamUrlCache = ConcurrentHashMap<String, CachedStreamUrl>()
+    private val streamUrlCache = ConcurrentHashMap<String, Lease>()
     private val failedStreamClientsUntil = ConcurrentHashMap<String, Long>()
 
     fun invalidateCachedStreamUrls(videoId: String) {
@@ -139,7 +137,7 @@ object YTPlayerUtils {
         val playbackTracking: PlayerResponse.PlaybackTracking?,
         val format: PlayerResponse.StreamingData.Format,
         val streamUrl: String,
-        val streamExpiresInSeconds: Int,
+        val streamExpiresAtMs: Long,
     )
     /**
      * Custom player response intended to use for playback.
@@ -163,11 +161,13 @@ object YTPlayerUtils {
                 else -> listOf(audioQuality)
             }.distinct()
 
+        val diagnostics = StreamAttempts()
         var lastError: Throwable? = null
         for (attempt in attempts) {
             val attemptResult =
                 runCatching {
                     playerResponseForPlaybackOnce(
+                        attempts = diagnostics,
                         videoId = videoId,
                         playlistId = playlistId,
                         audioQuality = attempt,
@@ -178,12 +178,18 @@ object YTPlayerUtils {
                     )
                 }
             if (attemptResult.isSuccess) return@runCatching attemptResult.getOrThrow()
+            when (val failure = attemptResult.exceptionOrNull()) {
+                is java.util.concurrent.CancellationException, is Error -> throw failure
+                is PlaybackException -> if (isBotDetectionException(failure)) throw failure
+                else -> Unit
+            }
             lastError = attemptResult.exceptionOrNull()
         }
         throw lastError ?: IllegalStateException("Failed to resolve stream")
     }
 
     private suspend fun playerResponseForPlaybackOnce(
+        attempts: StreamAttempts,
         videoId: String,
         playlistId: String?,
         audioQuality: AudioQuality,
@@ -196,14 +202,7 @@ object YTPlayerUtils {
         val signatureTimestamp = getSignatureTimestampOrNull(videoId)
         Timber.tag(logTag).v("Signature timestamp: $signatureTimestamp")
 
-        val isLoggedIn = YouTube.cookie != null
-        val sessionId = if (isLoggedIn) YouTube.dataSyncId else YouTube.visitorData
-        Timber.tag(logTag).v("Session authentication status: ${if (isLoggedIn) "Logged in" else "Not logged in"} (sessionId=${sessionId.orEmpty()})")
-
-        var format: PlayerResponse.StreamingData.Format? = null
-        var streamUrl: String? = null
-        var streamExpiresInSeconds: Int? = null
-        var streamPlayerResponse: PlayerResponse? = null
+        val isLoggedIn = !YouTube.cookie.isNullOrBlank()
 
         val orderedFallbackClients =
             (
@@ -228,8 +227,8 @@ object YTPlayerUtils {
             preferredYouTubeClient.takeIf { preferredStreamClient == PlayerStreamClient.ANDROID_VR } ?: MAIN_CLIENT
 
         Timber.tag(logTag).i("Fetching metadata response using client: ${metadataClient.clientName}")
-        val metadataPlayerResponse = runCatching {
-            YouTube.player(videoId, playlistId, metadataClient, signatureTimestamp).getOrThrow()}.getOrNull()
+        val metadata = YouTube.player(videoId, playlistId, metadataClient, signatureTimestamp)
+        val metadataPlayerResponse = metadata.getOrNull()
         val audioConfig = metadataPlayerResponse?.playerConfig?.audioConfig
         val videoDetails = metadataPlayerResponse?.videoDetails
         val playbackTracking = metadataPlayerResponse?.playbackTracking
@@ -251,11 +250,6 @@ object YTPlayerUtils {
         val botDetectedClients = mutableSetOf<String>()
 
         for ((index, client) in streamClients.withIndex()) {
-            format = null
-            streamUrl = null
-            streamExpiresInSeconds = null
-            streamPlayerResponse = null
-
             Timber.tag(logTag).v(
                 "Trying ${if (client == MAIN_CLIENT) "MAIN_CLIENT" else "fallback client"} ${index + 1}/${streamClients.size}: ${client.clientName}"
             )
@@ -265,18 +259,16 @@ object YTPlayerUtils {
                 continue
             }
 
-            streamPlayerResponse =
-                if (client == metadataClient) {
-                    metadataPlayerResponse
-                } else {
-                    Timber.tag(logTag).i("Fetching player response for fallback client: ${client.clientName}")
-                    YouTube.player(videoId, playlistId, client, signatureTimestamp).getOrNull()
-                }
-
-            if (streamPlayerResponse == null) continue
+            val result = if (client == metadataClient) {
+                metadata
+            } else {
+                YouTube.player(videoId, playlistId, client, signatureTimestamp)
+            }
+            val streamPlayerResponse = result.onFailure { attempts.playerFailure(it) }.getOrNull() ?: continue
 
             if (streamPlayerResponse.playabilityStatus.status != "OK") {
                 val reason = streamPlayerResponse.playabilityStatus.reason.orEmpty()
+                attempts.unplayable++
                 val isBotDetection = isBotDetectionError(reason)
                 Timber.tag(logTag).w(
                     "Player response status not OK: ${streamPlayerResponse.playabilityStatus.status}, reason: $reason, botDetection: $isBotDetection"
@@ -299,108 +291,33 @@ object YTPlayerUtils {
                     avoidCodecs = avoidCodecs,
                 )
 
-            if (candidates.isEmpty()) continue
+            val selected = attempts.select(
+                candidates.filterNot {
+                    isLoggedIn && expectedDurationMs != null && isLikelyPreview(it, expectedDurationMs)
+                },
+                streamPlayerResponse.streamingData?.expiresInSeconds,
+                { "$videoId:${client.clientName}:${client.clientVersion}:${it.itag}" },
+                streamUrlCache,
+                { findUrlOrNull(it, videoId, client) },
+                { validateStatus(it, client.userAgent) },
+            ) ?: continue
 
-            var selectedFormat: PlayerResponse.StreamingData.Format? = null
-            var selectedUrl: String? = null
-
-            for (candidate in candidates.asSequence().take(6)) {
-                if (isLoggedIn && expectedDurationMs != null && isLikelyPreview(candidate, expectedDurationMs)) continue
-                val cacheKey = buildCacheKey(videoId, candidate.itag)
-                val cached = streamUrlCache[cacheKey]
-                val candidateUrl =
-                    if (cached != null && cached.expiresAtMs > System.currentTimeMillis()) {
-                        cached.url
-                    } else {
-                        findUrlOrNull(candidate, videoId, client)
-                    } ?: continue
-                selectedFormat = candidate
-                selectedUrl = candidateUrl
-                break
-            }
-
-            if (selectedFormat == null || selectedUrl == null) continue
-
-            format = selectedFormat
-            streamUrl = selectedUrl
-            streamExpiresInSeconds = streamPlayerResponse.streamingData?.expiresInSeconds
-
-            if (streamExpiresInSeconds == null) {
-                streamPlayerResponse = null
-                continue
-            }
-
-            Timber.tag(logTag).i("Format found: ${format.mimeType}, bitrate: ${format.bitrate}")
-            Timber.tag(logTag).v("Stream expires in: $streamExpiresInSeconds seconds")
-
-            val valid = validateStatus(streamUrl, client.userAgent)
-            if (valid) {
-                Timber.tag(logTag).i("Stream validated successfully with client: ${client.clientName}")
-                break
-            }
-
-            Timber.tag(logTag).w("Stream validation failed with client: ${client.clientName}, trying next fallback")
-            format = null
-            streamUrl = null
-            streamExpiresInSeconds = null
-            streamPlayerResponse = null
+            return PlaybackData(
+                audioConfig, videoDetails, playbackTracking, selected.format,
+                selected.lease.url, selected.lease.until,
+            )
         }
 
-        if (streamPlayerResponse == null) {
-            if (botDetectedClients.isNotEmpty()) {
-                Timber.tag(logTag).e("Bot detection triggered on clients: $botDetectedClients - all clients failed")
-                throw PlaybackException(
-                    "Sign in to confirm you're not a bot",
-                    null,
-                    PlaybackException.ERROR_CODE_REMOTE_ERROR
-                )
-            }
-            Timber.tag(logTag).e("Bad stream player response - all clients failed")
-            throw Exception("Bad stream player response")
-        }
-
-        if (streamPlayerResponse.playabilityStatus.status != "OK") {
-            val errorReason = streamPlayerResponse.playabilityStatus.reason
-            Timber.tag(logTag).e("Playability status not OK: $errorReason")
+        if (botDetectedClients.isNotEmpty()) {
             throw PlaybackException(
-                errorReason,
-                null,
-                PlaybackException.ERROR_CODE_REMOTE_ERROR
+                "Sign in to confirm you're not a bot", null, PlaybackException.ERROR_CODE_REMOTE_ERROR
             )
         }
-
-        if (streamExpiresInSeconds == null) {
-            Timber.tag(logTag).e("Missing stream expire time")
-            throw Exception("Missing stream expire time")
-        }
-
-        if (format == null) {
-            Timber.tag(logTag).e("Could not find suitable format for quality: $audioQuality. Available formats from last client: ${streamPlayerResponse.streamingData?.adaptiveFormats?.filter { it.isAudio }?.map { "${it.mimeType} @ ${it.bitrate}bps (itag: ${it.itag})" }}")
-            throw Exception("Could not find format for quality: $audioQuality")
-        }
-
-        if (streamUrl == null) {
-            Timber.tag(logTag).e("Could not find stream url for format: ${format.mimeType}, itag: ${format.itag}")
-            throw Exception("Could not find stream url")
-        }
-
-        Timber.tag(logTag).i("Successfully obtained playback data with format: ${format.mimeType}, bitrate: ${format.bitrate}")
-
-        streamUrlCache[buildCacheKey(videoId, format.itag)] =
-            CachedStreamUrl(
-                url = streamUrl,
-                expiresAtMs = System.currentTimeMillis() + (streamExpiresInSeconds * 1000L),
-            )
-
-        return PlaybackData(
-            audioConfig,
-            videoDetails,
-            playbackTracking,
-            format,
-            streamUrl,
-            streamExpiresInSeconds,
+        throw PlaybackException(
+            attempts.summary(), null, PlaybackException.ERROR_CODE_REMOTE_ERROR
         )
     }
+
     /**
      * Simple player response intended to use for metadata only.
      * Stream URLs of this response might not work so don't use them.
@@ -530,10 +447,9 @@ object YTPlayerUtils {
     }
     /**
      * Checks if the stream url returns a successful status.
-     * If this returns true the url is likely to work.
-     * If this returns false the url might cause an error during playback.
+     * Classify transport failures separately from format failures.
      */
-    private fun validateStatus(url: String, userAgent: String): Boolean {
+    private fun validateStatus(url: String, userAgent: String): Probe {
         Timber.tag(logTag).v("Validating stream URL status")
         try {
             val httpUrl = url.toHttpUrlOrNull()
@@ -562,16 +478,16 @@ object YTPlayerUtils {
                         .build()
 
                 val code = currentStreamClient().newCall(rangeRequest).execute().use { response -> response.code }
-                if (code == 403) return false
-                if (code !in 200..399 && code != 416) return false
+                val outcome = probeStatus(code, range == probeRanges.first())
+                if (outcome != Probe.OK) return outcome
             }
 
-            return true
-        } catch (e: Exception) {
-            Timber.tag(logTag).e(e, "Stream URL validation failed with exception")
-            reportException(e)
+            return Probe.OK
+        } catch (e: java.io.IOException) {
+            return Probe.NETWORK
+        } catch (e: IllegalArgumentException) {
+            return Probe.INVALID
         }
-        return false
     }
     /**
      * Wrapper around the [NewPipeUtils.getSignatureTimestamp] function which reports exceptions
@@ -612,10 +528,6 @@ object YTPlayerUtils {
         }
 
         return url
-    }
-
-    private fun buildCacheKey(videoId: String, itag: Int): String {
-        return "$videoId:$itag"
     }
 
     private fun isBotDetectionError(reason: String): Boolean {
